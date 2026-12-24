@@ -1,23 +1,30 @@
 [project]
 name = "top-anime-openings"
-version = "0.0.1"
+version = "1.0.0"
 description = "Generate Top Anime Openings compilation videos from a user-provided ranking."
 readme = "README.md"
+license-files = ["LICENSE", "src/top_anime_openings/assets/*-OFL.txt"]
 requires-python = ">=3.12"
-license = { text = "MIT" }
+license = "MIT AND OFL-1.1"
 authors = [{ name = "vde-maga" }]
 keywords = ["anime", "openings", "video", "ffmpeg", "cli"]
 dependencies = [
+  "fonttools>=4.50",
   "httpx>=0.27",
-  "typer>=0.12",
-  "rich>=13.7",
-  "pydantic>=2.7",
+  "imageio-ffmpeg>=0.6",
   "platformdirs>=4.2",
-  "filelock>=4.2.4",
+  "pydantic>=2.7",
+  "rich>=13.7",
+  "starlette>=0.40",
+  "typer>=0.12",
+  "uvicorn>=0.30",
 ]
 
 [project.scripts]
 tao = "top_anime_openings.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/ruiribeiro04/tao"
 
 [dependency-groups]
 dev = [
@@ -29,7 +36,7 @@ dev = [
 ]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
@@ -39,11 +46,17 @@ packages = ["src/top_anime_openings"]
 line-length = 100
 target-version = "py312"
 src = ["src", "tests"]
+# Experiments, kept as they were run.
+extend-exclude = ["research"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 # Typer commonly uses function calls in argument defaults.
 ignore = ["B008"]
+
+[tool.ruff.lint.per-file-ignores]
+# Test data contains the look-alike characters people really type.
+"tests/*" = ["RUF001", "RUF005"]
 
 [tool.mypy]
 python_version = "3.12"
@@ -55,13 +68,9 @@ no_implicit_optional = true
 strict_equality = true
 
 [[tool.mypy.overrides]]
-module = ["platformdirs.*"]
+module = ["fontTools.*", "imageio_ffmpeg.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
-
-[[tool.mypy.overrides]]
-module = ["filelock.*"]
-ignore_missing_imports = true

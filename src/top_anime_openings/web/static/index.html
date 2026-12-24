@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="pt">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>tao</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="preload" href="/fonts/DelaGothicOne-Regular.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/builder.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body data-step="write">
+  <header>
+    <span class="brand">tao</span>
+    <button type="button" class="link" id="language" lang="en"></button>
+  </header>
+
+  <main>
+    <section id="write" aria-labelledby="write-title">
+      <h1 id="write-title" tabindex="-1" data-t="writeTitle"></h1>
+      <p class="lead" data-t="writeHelp"></p>
+      <form id="list-form">
+        <div class="sheet">
+          <ol id="gutter" aria-hidden="true"></ol>
+          <textarea id="list" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off"
+            aria-labelledby="write-title"></textarea>
+        </div>
+        <p class="problem" id="write-problem" role="alert" hidden></p>
+        <div class="actions">
+          <button type="submit" class="primary" data-t="search"></button>
+          <button type="button" class="link" id="example" data-t="example"></button>
+          <label class="link file"><span data-t="openList"></span>
+            <input type="file" id="list-file" accept=".txt,.md,.csv,text/plain">
+          </label>
+        </div>
+      </form>
+    </section>
+
+    <section id="check" aria-labelledby="check-title" hidden>
+      <h1 id="check-title" tabindex="-1" data-t="checkTitle"></h1>
+      <p class="lead" id="summary" role="status"></p>
+      <ol id="entries"></ol>
+      <form id="options">
+        <label class="field title-field"><span data-t="videoTitle"></span>
+          <input type="text" id="title" maxlength="80" required>
+        </label>
+        <div class="choices">
+          <fieldset>
+            <legend data-t="lengthQuestion"></legend>
+            <label><input type="radio" name="seconds" value="15" checked><span data-t="length15"></span></label>
+            <label><input type="radio" name="seconds" value="30"><span data-t="length30"></span></label>
+            <label><input type="radio" name="seconds" value="full"><span data-t="lengthFull"></span></label>
+          </fieldset>
+          <fieldset>
+            <legend data-t="orderQuestion"></legend>
+            <label><input type="radio" name="order" value="up" checked><span data-t="orderUp"></span></label>
+            <label><input type="radio" name="order" value="down"><span data-t="orderDown"></span></label>
+          </fieldset>
+          <fieldset>
+            <legend data-t="qualityQuestion"></legend>
+            <label><input type="radio" name="height" value="1080" checked><span data-t="quality1080"></span></label>
+            <label><input type="radio" name="height" value="720"><span data-t="quality720"></span></label>
+          </fieldset>
+        </div>
+        <p class="note look-note" id="look-note" hidden>
+          <span data-t="customised"></span>
+          <button type="button" class="link" id="plain-look" data-t="plainLook"></button>
+        </p>
+        <p class="problem" id="check-problem" role="alert" hidden></p>
+        <div class="actions">
+          <button type="submit" class="primary" id="make" data-t="make"></button>
+          <button type="button" class="link" data-go="write" data-t="backToList"></button>
+          <button type="button" class="link" id="customise" data-t="customise"></button>
+          <span id="total" class="note"></span>
+        </div>
+      </form>
+    </section>
+
+    <section id="builder" aria-labelledby="builder-title" hidden>
+      <div class="builder-head">
+        <h1 id="builder-title" tabindex="-1" data-t="builderTitle"></h1>
+        <div class="builder-tools">
+          <button type="button" class="link" id="undo" data-t="b_undo" disabled></button>
+          <button type="button" class="link" id="redo" data-t="b_redo" disabled></button>
+          <button type="button" class="link" id="reset-look" data-t="b_resetAll"></button>
+          <button type="button" class="link" id="builder-language"></button>
+          <button type="button" class="primary" data-go="check" data-t="b_done"></button>
+        </div>
+      </div>
+      <fieldset id="moments"></fieldset>
+      <div class="builder-columns">
+        <div class="stage">
+          <div class="room">
+            <div id="screen">
+              <img id="still" hidden>
+              <video id="motion" muted playsinline hidden></video>
+              <div id="guide-v" class="guide" hidden></div>
+              <div id="guide-h" class="guide" hidden></div>
+              <div id="handle" tabindex="0" role="button" hidden></div>
+              <p id="screen-status" role="status" hidden></p>
+            </div>
+          </div>
+          <div class="transport">
+            <button type="button" class="small" id="play"></button>
+            <label class="pick"><span data-t="b_sample"></span><select id="sample"></select></label>
+            <button type="button" class="link" id="compare" aria-pressed="false" data-t="b_compare"></button>
+            <p class="hint" id="preview-note" role="status"></p>
+          </div>
+          <div id="timeline" hidden>
+            <div class="scrubber">
+              <output id="readout" for="scrub"></output>
+              <input type="range" id="scrub" step="0.01" data-label="b_time">
+            </div>
+            <ol id="tracks"></ol>
+            <div class="key-actions">
+              <button type="button" class="link" id="lines"></button>
+              <button type="button" class="link" id="add-key" data-t="b_addKey"></button>
+              <button type="button" class="link" id="delete-key" data-t="b_deleteKey"></button>
+              <button type="button" class="link" id="own-motion" data-t="b_makeOwn" hidden></button>
+              <button type="button" class="link" id="follow-motion" data-t="b_follow" hidden></button>
+              <span class="hint" data-t="b_timelineHelp"></span>
+            </div>
+          </div>
+        </div>
+        <div id="panel"></div>
+      </div>
+    </section>
+
+    <section id="work" aria-labelledby="work-title" hidden>
+      <h1 id="work-title" tabindex="-1" data-t="workTitle"></h1>
+      <p id="percent" aria-hidden="true">0%</p>
+      <progress id="bar" max="1" value="0" aria-labelledby="work-title"></progress>
+      <p class="lead" id="stage" role="status"></p>
+      <p class="note" data-t="workHelp"></p>
+      <div class="actions">
+        <button type="button" class="secondary" id="cancel" data-t="cancel"></button>
+      </div>
+    </section>
+
+    <section id="done" aria-labelledby="done-title" hidden>
+      <h1 id="done-title" tabindex="-1" data-t="doneTitle"></h1>
+      <div id="skipped" class="problem" role="status" hidden>
+        <p id="skipped-list"></p>
+        <button type="button" class="link" id="replace" data-t="replaceSkipped"></button>
+      </div>
+      <video id="result" controls playsinline></video>
+      <p class="note"><span data-t="savedIn"></span> <span id="saved" class="path"></span></p>
+      <div class="actions">
+        <button type="button" class="primary" id="folder" data-t="openFolder"></button>
+        <a class="secondary" id="save" download data-t="saveCopy"></a>
+        <button type="button" class="link" data-go="write" data-t="another"></button>
+      </div>
+    </section>
+
+    <section id="failed" aria-labelledby="failed-title" hidden>
+      <h1 id="failed-title" tabindex="-1" data-t="failedTitle"></h1>
+      <p class="lead" id="failure"></p>
+      <details><summary data-t="technical"></summary><pre id="failure-detail"></pre></details>
+      <div class="actions">
+        <button type="button" class="primary" id="retry" data-t="retry"></button>
+        <button type="button" class="link" data-go="check" data-t="backToList"></button>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="terms" aria-labelledby="terms-title">
+    <h2 id="terms-title" data-t="termsTitle"></h2>
+    <p data-t="termsSource"></p>
+    <p data-t="termsUse"></p>
+    <p><a href="https://animethemes.moe/about/terms-of-service" target="_blank" rel="noreferrer" data-t="termsLink"></a></p>
+    <form method="dialog" class="actions">
+      <button value="yes" class="primary" data-t="termsYes"></button>
+      <button value="no" class="link" data-t="termsNo" formnovalidate></button>
+    </form>
+  </dialog>
+</body>
+</html>

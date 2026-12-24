@@ -1,0 +1,48 @@
+# Pushing a tag such as v1.0.0 publishes one ready-to-open program per system.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, built: tao.exe, name: tao-windows.exe }
+          - { os: macos-latest, built: tao, name: tao-mac }
+          - { os: ubuntu-22.04, built: tao, name: tao-linux }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Build
+        run: >
+          uv run --locked --no-dev --with pyinstaller pyinstaller --onefile --name tao
+          --collect-data top_anime_openings --collect-all imageio_ffmpeg
+          packaging/tao.py
+      - name: Check that it starts
+        shell: bash
+        run: ./dist/${{ matrix.built }} doctor
+      - shell: bash
+        run: mv dist/${{ matrix.built }} ${{ matrix.name }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" tao-* --repo "$GITHUB_REPOSITORY" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

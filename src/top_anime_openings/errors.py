@@ -1,51 +1,62 @@
 from __future__ import annotations
 
-from typing import Any
-
 
 class TaoError(RuntimeError):
-    """Base error for tao."""
+    """Base error for tao.
+
+    ``code`` is what the web app translates into a plain-language message.
+    """
+
+    code = "unknown"
 
 
-class RenderError(TaoError):
-    """Raised when rendering fails."""
+class InputError(TaoError):
+    """The ranking the user supplied cannot be used."""
 
-
-class SourceNotFoundError(TaoError):
-    """Raised when a required local source file is missing."""
+    code = "input"
 
 
 class ProviderError(TaoError):
-    """Raised when an external provider fails."""
+    """A metadata provider could not be reached or returned something unusable."""
 
-
-class AnimeThemesError(ProviderError):
-    """Raised when the AnimeThemes provider fails."""
-
-
-class AnimeThemesGraphQLError(AnimeThemesError):
-    """Raised when the AnimeThemes GraphQL API returns validation/errors."""
-
-    def __init__(self, message: str, errors: list[dict[str, Any]] | None = None) -> None:
-        super().__init__(message)
-        self.errors = errors or []
-
-
-class AnimeThemesHTTPError(AnimeThemesError):
-    """Raised when the AnimeThemes API returns a non-success HTTP status."""
-
-    def __init__(self, message: str, status_code: int) -> None:
-        super().__init__(message)
-        self.status_code = status_code
+    code = "provider"
 
 
 class DownloadError(TaoError):
-    """Raised when media download fails."""
+    """A video could not be downloaded."""
+
+    code = "download"
 
 
-class MediaValidationError(TaoError):
-    """Raised when downloaded media fails validation."""
+class VideoGoneError(DownloadError):
+    """AnimeThemes lists a video that is not on its server any more."""
+
+    code = "video_gone"
+
+    def __init__(self, message: str, ranks: list[int] | None = None) -> None:
+        super().__init__(message)
+        self.ranks = ranks or []
 
 
-class HighlightError(TaoError):
-    """Raised when highlight detection fails."""
+class MediaError(TaoError):
+    """A media file is missing or unusable."""
+
+    code = "media"
+
+
+class DiskSpaceError(TaoError):
+    """There is not enough free disk space."""
+
+    code = "disk"
+
+
+class RenderError(TaoError):
+    """ffmpeg failed."""
+
+    code = "render"
+
+
+class CancelledError(TaoError):
+    """The user cancelled the job."""
+
+    code = "cancelled"

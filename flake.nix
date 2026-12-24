@@ -19,15 +19,13 @@
             git
             cacert
             ffmpeg
-            file
-            fontconfig
-            dejavu_fonts
-            noto-fonts
             ruff
           ];
 
           env = {
             PYTHONNOUSERSITE = "1";
+            # The ffmpeg that comes with imageio-ffmpeg does not run on NixOS.
+            IMAGEIO_FFMPEG_EXE = "${pkgs.ffmpeg}/bin/ffmpeg";
           };
 
           shellHook = ''
@@ -40,8 +38,7 @@
             echo ""
             echo "Common commands:"
             echo "  uv sync --all-groups"
-            echo "  uv run tao --help"
-            echo "  uv run tao doctor"
+            echo "  uv run tao"
             echo "  uv run pytest"
             echo "  ruff format ."
             echo "  ruff check ."

@@ -1,179 +1,97 @@
 from __future__ import annotations
 
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
-TransitionMode = Literal["none", "fade", "crossfade"]
+from top_anime_openings.style import Style
+
+TransitionMode = Literal["number", "fade", "crossfade", "none"]
 ThemeType = Literal["OP", "ED", "IN"]
+
+MAX_ENTRIES = 100
+DEFAULT_TITLE = "Top Anime Openings"
+
+Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class OutputConfig(BaseModel):
-    width: int = 1920
-    height: int = 1080
-    fps: int = 30
-    video_codec: str = "libx264"
-    audio_codec: str = "aac"
-    crf: int = 18
-    preset: str = "medium"
-    audio_bitrate: str = "192k"
-    sample_rate: int = 48000
-    channels: int = 2
-    pixel_format: str = "yuv420p"
-    intro_seconds: float = 3.0
-    overlay_show_anime: bool = True
-    transition_mode: TransitionMode = "fade"
-    transition_duration: float = 0.5
+    width: int = Field(default=1920, ge=16, le=7680, multiple_of=2)
+    height: int = Field(default=1080, ge=16, le=4320, multiple_of=2)
+    # None picks the frame rate most of the sources already use.
+    fps: int | None = Field(default=None, ge=1, le=120)
+    crf: int = Field(default=20, ge=0, le=51)
+    preset: Text = "veryfast"
+    audio_bitrate: Text = "192k"
+    intro_seconds: float = Field(default=3.5, ge=0, le=30)
+    transition_mode: TransitionMode = "number"
+    transition_duration: float = Field(default=0.5, ge=0, le=5)
+    # None uses each opening from start to end.
+    excerpt_seconds: float | None = Field(default=15.0, ge=1, le=600)
+    # True plays the last position first and number one at the end.
+    countdown: bool = False
+    style: Style = Field(default_factory=Style)
 
-    @field_validator("width", "height")
-    @classmethod
-    def _validate_dimensions(cls, value: int) -> int:
-        if value <= 0:
-            raise ValueError("width and height must be positive")
-        if value % 2 != 0:
-            raise ValueError("width and height must be even for yuv420p")
-        return value
+    @model_validator(mode="after")
+    def _landscape(self) -> Self:
+        if self.width * 3 < self.height * 4:
+            raise ValueError("the picture must be at least as wide as 4:3")
+        return self
 
-    @field_validator("fps", "sample_rate", "channels")
-    @classmethod
-    def _validate_positive_int(cls, value: int) -> int:
-        if value <= 0:
-            raise ValueError("value must be positive")
-        return value
 
-    @field_validator("crf")
-    @classmethod
-    def _validate_crf(cls, value: int) -> int:
-        if value < 0 or value > 51:
-            raise ValueError("crf must be between 0 and 51")
-        return value
+class StyleFile(BaseModel):
+    """A look saved from the builder, with the settings of the output it goes with."""
 
-    @field_validator("preset", "video_codec", "audio_codec", "pixel_format")
-    @classmethod
-    def _validate_non_empty_string(cls, value: str) -> str:
-        text = value.strip()
-        if not text:
-            raise ValueError("value cannot be empty")
-        return text
+    model_config = ConfigDict(extra="forbid")
 
-    @field_validator("audio_bitrate")
-    @classmethod
-    def _validate_audio_bitrate(cls, value: str) -> str:
-        text = value.strip()
-        if not text:
-            raise ValueError("audio_bitrate cannot be empty")
-        return text
+    style: Style = Field(default_factory=Style)
+    transition_mode: TransitionMode | None = None
+    transition_duration: float | None = Field(default=None, ge=0, le=5)
+    intro_seconds: float | None = Field(default=None, ge=0, le=30)
 
-    @field_validator("intro_seconds")
-    @classmethod
-    def _validate_intro_seconds(cls, value: float) -> float:
-        if value < 0:
-            raise ValueError("intro_seconds cannot be negative")
-        return value
-
-    @field_validator("transition_duration")
-    @classmethod
-    def _validate_transition_duration(cls, value: float) -> float:
-        if value < 0:
-            raise ValueError("transition_duration cannot be negative")
-        if value > 5:
-            raise ValueError("transition_duration cannot exceed 5 seconds")
-        return value
+    def apply(self, output: OutputConfig) -> OutputConfig:
+        changes = {name: value for name, value in self if value is not None}
+        return output.model_copy(update=changes)
 
 
 class RankingEntry(BaseModel):
-    rank: int
-    title: str
+    """One line of the user's list, before it is matched to a real opening."""
+
+    rank: int = Field(ge=1)
+    title: Text
     anime: str | None = None
     theme_type: ThemeType | None = None
-    sequence: int | None = None
+    sequence: int | None = Field(default=None, ge=1)
     source: str | None = None
 
-    @field_validator("rank")
+    @field_validator("anime", "source")
     @classmethod
-    def _validate_rank(cls, value: int) -> int:
-        if value < 1:
-            raise ValueError("rank must be positive")
-        return value
-
-    @field_validator("title", mode="before")
-    @classmethod
-    def _validate_title(cls, value: object) -> str:
-        if not isinstance(value, str):
-            raise ValueError("title must be a string")
-
-        text = value.strip()
-        if not text:
-            raise ValueError("title cannot be empty")
-
-        return text
-
-    @field_validator("anime", mode="before")
-    @classmethod
-    def _normalize_anime(cls, value: object) -> str | None:
-        if value is None:
-            return None
-
-        if not isinstance(value, str):
-            raise ValueError("anime must be a string or null")
-
-        text = value.strip()
-        return text or None
-
-    @field_validator("source", mode="before")
-    @classmethod
-    def _normalize_source(cls, value: object) -> str | None:
-        if value is None:
-            return None
-
-        if not isinstance(value, str):
-            raise ValueError("source must be a string or null")
-
-        text = value.strip()
-        return text or None
+    def _blank_is_none(cls, value: str | None) -> str | None:
+        return (value or "").strip() or None
 
     @model_validator(mode="after")
-    def _validate_theme_fields(self) -> Self:
-        if self.theme_type is not None:
-            if self.anime is None:
-                raise ValueError("theme_type requires anime")
-            if self.sequence is None:
-                self.sequence = 1
-
-        if self.sequence is not None:
-            if self.anime is None:
-                raise ValueError("sequence requires anime")
-            if self.sequence < 1:
-                raise ValueError("sequence must be positive")
-
+    def _theme_needs_anime(self) -> Self:
+        if (self.theme_type or self.sequence) and self.anime is None:
+            raise ValueError("theme_type and sequence require anime")
         return self
 
 
 class Ranking(BaseModel):
-    version: Literal[1] = 1
-    title: str = "Top Anime Openings"
+    title: Text = DEFAULT_TITLE
     output: OutputConfig = Field(default_factory=OutputConfig)
-    entries: list[RankingEntry]
-
-    @field_validator("title", mode="before")
-    @classmethod
-    def _validate_title(cls, value: object) -> str:
-        if not isinstance(value, str):
-            raise ValueError("title must be a string")
-
-        text = value.strip()
-        return text or "Top Anime Openings"
+    entries: list[RankingEntry] = Field(min_length=1, max_length=MAX_ENTRIES)
 
     @model_validator(mode="after")
-    def _validate_entries(self) -> Self:
-        if not self.entries:
-            raise ValueError("ranking must contain at least one entry")
-
-        seen: set[int] = set()
-        for entry in self.entries:
-            if entry.rank in seen:
-                raise ValueError(f"duplicate rank: {entry.rank}")
-            seen.add(entry.rank)
-
-        self.entries = sorted(self.entries, key=lambda entry: entry.rank)
+    def _unique_ranks(self) -> Self:
+        ranks = [entry.rank for entry in self.entries]
+        if len(set(ranks)) != len(ranks):
+            raise ValueError("two entries have the same rank")
+        self.entries.sort(key=lambda entry: entry.rank)
         return self

@@ -1,897 +1,313 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import logging
+import shutil
 from pathlib import Path
 from typing import Annotated
 
 import typer
 from pydantic import ValidationError
 from rich.console import Console
+from rich.markup import escape
+from rich.progress import BarColumn, TaskProgressColumn, TextColumn, TimeElapsedColumn
+from rich.progress import Progress as ProgressBar
 
-from top_anime_openings import __version__
-from top_anime_openings.animethemes import AnimeThemesClient, resolve_entry
-from top_anime_openings.cache import ApiCache
-from top_anime_openings.doctor import run_doctor
-from top_anime_openings.download import default_media_cache_root, download_lockfile
-from top_anime_openings.errors import (
-    AnimeThemesError,
-    DownloadError,
-    HighlightError,
-    MediaValidationError,
-    RenderError,
-    SourceNotFoundError,
-)
-from top_anime_openings.ffprobe import FFprobeError, probe_media
-from top_anime_openings.highlight import detect_highlight
+from top_anime_openings import __version__, settings
+from top_anime_openings.cache import cache_root
+from top_anime_openings.errors import InputError, TaoError
+from top_anime_openings.ffmpeg import ffmpeg_exe, run_ffmpeg
 from top_anime_openings.lockfile import (
-    Highlight,
     Lockfile,
+    MatchNote,
     ResolvedEntry,
-    default_lock_path,
+    is_lockfile,
     read_lockfile,
     write_lockfile,
 )
-from top_anime_openings.make import make_ranking
-from top_anime_openings.models import OutputConfig, Ranking
-from top_anime_openings.pipeline import render_lockfile, render_ranking
-from top_anime_openings.ratelimit import TokenBucketRateLimiter
-from top_anime_openings.summary import summarize_lockfile
-from top_anime_openings.text import load_ranking_json, parse_ranking_file
+from top_anime_openings.make import Progress, make_video
+from top_anime_openings.models import OutputConfig, StyleFile, TransitionMode
+from top_anime_openings.overlay import font_files
+from top_anime_openings.resolve import Resolver
+from top_anime_openings.text import format_validation_error, load_ranking
+from top_anime_openings.web.server import DEFAULT_PORT, serve
+
+TERMS_URL = "https://animethemes.moe/about/terms-of-service"
+EXIT_INPUT, EXIT_TERMS, EXIT_UNSURE = 2, 3, 4
+
+NOTES: dict[MatchNote, str] = {
+    "ambiguous": "several openings match equally well",
+    "first_of_many": "the first of several openings of this anime",
+    "uncertain": "the names are only similar",
+    "counted_across_seasons": "counted across all seasons",
+    "not_an_opening": "this is not an opening theme",
+    "not_found": "not found on AnimeThemes",
+    "video_gone": "AnimeThemes no longer has the video",
+    "video_replaced": "the video asked for is gone; this is from the same anime",
+}
+
+SKIPPED = {
+    "video_gone": NOTES["video_gone"],
+    "download": "the download failed",
+    "media": "the video is damaged",
+}
 
 app = typer.Typer(
-    help="Generate Top Anime Openings compilation videos.",
-    no_args_is_help=True,
+    help="Make a video from a list of anime openings. Run without a command to open the app.",
     pretty_exceptions_show_locals=False,
+    context_settings={"help_option_names": ["-h", "--help"]},
 )
 console = Console()
 
-highlight_app = typer.Typer(
-    help="Manage opening highlights.",
-    no_args_is_help=True,
-    pretty_exceptions_show_locals=False,
-)
-app.add_typer(highlight_app, name="highlight")
-
-VALID_TRANSITION_MODES = {"none", "fade", "crossfade"}
-
-
-def _version_callback(value: bool) -> None:
-    if value:
-        console.print(__version__)
-        raise typer.Exit()
+AcceptTerms = Annotated[
+    bool,
+    typer.Option(
+        "--accept-animethemes-terms",
+        help=f"Accept the AnimeThemes terms ({TERMS_URL}). Remembered afterwards.",
+    ),
+]
+CacheDir = Annotated[
+    Path | None, typer.Option("--cache-dir", help="Where downloaded videos are kept.")
+]
 
 
-def _load_ranking(path: Path) -> Ranking:
-    if path.suffix.lower() == ".json":
-        return load_ranking_json(path)
-    return parse_ranking_file(path)
+def _fail(message: str, code: int = 1) -> typer.Exit:
+    console.print(f"[red]Error:[/] {escape(message)}")
+    return typer.Exit(code)
 
 
-def _format_bytes(size: int) -> str:
-    if size < 1024:
-        return f"{size} B"
-    if size < 1024 * 1024:
-        return f"{size / 1024:.1f} KiB"
-    return f"{size / (1024 * 1024):.1f} MiB"
+def _require_terms(accepted: bool) -> None:
+    if accepted:
+        settings.accept_terms()
+    elif not settings.terms_accepted():
+        raise _fail(
+            f"Openings come from AnimeThemes. Read {TERMS_URL} and add "
+            "--accept-animethemes-terms once.",
+            EXIT_TERMS,
+        )
 
 
-def _read_lockfile_or_exit(path: Path) -> Lockfile:
-    if not path.exists():
-        console.print(f"[red]MISSING[/] file: {path}")
-        raise typer.Exit(code=2)
-
-    if not path.is_file():
-        console.print(f"[red]INVALID[/] not a file: {path}")
-        raise typer.Exit(code=2)
-
+def _resolve(path: Path, cache_dir: Path) -> Lockfile:
+    ranking = load_ranking(path)
+    resolver = Resolver(cache_dir)
+    entries: list[ResolvedEntry] = []
     try:
-        return read_lockfile(path)
-    except ValidationError as exc:
-        console.print("[red]INVALID[/] lockfile schema. Run tao resolve first.")
-        for error in exc.errors():
-            loc = ".".join(str(part) for part in error["loc"])
-            console.print(f"  {loc}: {error['msg']}")
-        raise typer.Exit(code=2) from exc
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
-        console.print(f"[red]INVALID[/] lockfile: {exc}. Run tao resolve first.")
-        raise typer.Exit(code=2) from exc
+        for entry in ranking.entries:
+            with console.status(f"Searching: {escape(entry.title)}"):
+                result = resolver.resolve(entry)
+            entries.append(result)
+            _print_match(result)
+    finally:
+        resolver.close()
+    return Lockfile(title=ranking.title, output=ranking.output, entries=entries)
 
 
-def _normalize_transition_mode(value: str | None) -> str | None:
-    if value is None:
-        return None
-
-    normalized = value.strip().lower()
-
-    if normalized not in VALID_TRANSITION_MODES:
-        raise typer.BadParameter("transition must be one of: none, fade, crossfade")
-
-    return normalized
-
-
-def _apply_transition_override(
-    output: OutputConfig,
-    mode: str | None,
-    duration: float | None,
-) -> OutputConfig:
-    normalized_mode = _normalize_transition_mode(mode)
-
-    if duration is not None and (duration < 0 or duration > 5):
-        raise typer.BadParameter("transition-duration must be between 0 and 5 seconds")
-
-    updates: dict[str, object] = {}
-
-    if normalized_mode is not None:
-        updates["transition_mode"] = normalized_mode
-
-    if duration is not None:
-        updates["transition_duration"] = duration
-
-    if not updates:
-        return output
-
-    return output.model_copy(update=updates)
+def _print_match(entry: ResolvedEntry) -> None:
+    color = {"ok": "green", "check": "yellow", "missing": "red"}[entry.status]
+    if entry.source:
+        found = entry.source
+    elif entry.opening:
+        found = f"{entry.opening.song} — {entry.opening.anime}"
+    else:
+        found = "nothing"
+    note = f" ({NOTES[entry.note]})" if entry.note else ""
+    console.print(
+        f"[{color}]{entry.status:>7}[/] #{entry.rank} {escape(entry.title)} → "
+        f"{escape(found + note)}",
+        highlight=False,
+    )
 
 
-@app.callback()
+@app.callback(invoke_without_command=True)
 def main(
-    version: Annotated[
-        bool,
-        typer.Option(
-            "--version",
-            "-V",
-            help="Print the tao version and exit.",
-            callback=_version_callback,
-            is_eager=True,
-        ),
-    ] = False,
+    context: typer.Context,
+    version: Annotated[bool, typer.Option("--version", "-V", help="Show the version.")] = False,
 ) -> None:
-    return None
+    logging.basicConfig(level=logging.WARNING, format="%(message)s")
+    if version:
+        console.print(__version__, highlight=False)
+        raise typer.Exit
+    if context.invoked_subcommand is None:
+        context.invoke(open_app)
 
 
-@app.command()
-def doctor() -> None:
-    """Check whether required local tools are available."""
-    results = run_doctor()
-    colors = {
-        "OK": "green",
-        "WARN": "yellow",
-        "FAIL": "red",
-    }
+@app.command("app")
+def open_app(
+    port: Annotated[int, typer.Option(help="Port of the local page.")] = DEFAULT_PORT,
+    browser: Annotated[bool, typer.Option(help="Open the browser.")] = True,
+    output_dir: Annotated[
+        Path | None, typer.Option("--output-dir", help="Where finished videos are saved.")
+    ] = None,
+    cache_dir: CacheDir = None,
+) -> None:
+    """Open the app in the browser (the default)."""
 
-    for result in results:
-        detail = f" - {result.detail}" if result.detail else ""
-        console.print(f"[{colors[result.status]}]{result.status}[/] {result.name}{detail}")
+    def announce(url: str) -> None:
+        console.print(f"\n  tao: [bold]{url}[/]\n", highlight=False)
+        console.print("  PT  Deixe esta janela aberta. Para sair, feche-a.")
+        console.print("  EN  Keep this window open. Close it to quit.\n")
 
-    if any(result.status == "FAIL" for result in results):
-        console.print("[red]FAIL[/] doctor")
-        raise typer.Exit(code=1)
-
-    console.print("[green]PASS[/] doctor")
-
-
-@app.command()
-def validate(path: Path) -> None:
-    """Validate a ranking input file."""
-    if not path.exists():
-        console.print(f"[red]MISSING[/] file: {path}")
-        raise typer.Exit(code=2)
-
-    if not path.is_file():
-        console.print(f"[red]INVALID[/] not a file: {path}")
-        raise typer.Exit(code=2)
-
-    try:
-        ranking = _load_ranking(path)
-    except ValidationError as exc:
-        console.print("[red]INVALID[/] ranking schema")
-        for error in exc.errors():
-            loc = ".".join(str(part) for part in error["loc"])
-            console.print(f"  {loc}: {error['msg']}")
-        raise typer.Exit(code=2) from exc
-    except (ValueError, OSError, UnicodeDecodeError) as exc:
-        console.print(f"[red]ERROR[/] {exc}")
-        raise typer.Exit(code=2) from exc
-
-    console.print(f"[green]OK[/] parsed {len(ranking.entries)} entries")
-    console.print(f"[bold]{ranking.title}[/bold]")
-
-    for entry in ranking.entries:
-        if entry.anime:
-            console.print(f"[cyan]#{entry.rank}[/cyan] {entry.title} \u2014 {entry.anime}")
-        else:
-            console.print(f"[cyan]#{entry.rank}[/cyan] {entry.title}")
+    serve(
+        port=port,
+        open_browser=browser,
+        output_dir=output_dir,
+        cache_dir=cache_dir,
+        announce=announce,
+    )
 
 
 @app.command()
 def resolve(
-    path: Path,
-    accept_animethemes_terms: bool = typer.Option(
-        False,
-        "--accept-animethemes-terms",
-        help="Accept AnimeThemes provider terms for remote metadata resolution.",
-    ),
-    output: Path | None = typer.Option(
-        None,
-        "--output",
-        "-o",
-        help="Lockfile output path. Defaults to <input>.lock.json.",
-    ),
-    first: int = typer.Option(
-        10,
-        "--first",
-        min=1,
-        max=100,
-        help="Number of candidates to request per search query.",
-    ),
-    best_guess: bool = typer.Option(
-        False,
-        "--best-guess",
-        help="Accept ambiguous or low-confidence matches with warnings instead of failing.",
-    ),
-    allow_partial: bool = typer.Option(
-        False,
-        "--allow-partial",
-        help="Write lockfile and exit successfully even if some entries fail to resolve.",
-    ),
-    min_score: float = typer.Option(
-        0.65,
-        "--min-score",
-        min=0.0,
-        max=1.0,
-        help="Minimum automatic acceptance score.",
-    ),
-    cache_dir: Path | None = typer.Option(
-        None,
-        "--cache-dir",
-        help="Override cache directory root.",
-    ),
+    path: Annotated[Path, typer.Argument(help="List of openings (.txt or .json).")],
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Default: <list>.lock.json")
+    ] = None,
+    accept_animethemes_terms: AcceptTerms = False,
+    cache_dir: CacheDir = None,
 ) -> None:
-    """Resolve ranking entries to AnimeThemes candidates and write a lockfile."""
-    if not accept_animethemes_terms:
-        console.print(
-            "[red]TERMS[/] AnimeThemes resolution is opt-in. "
-            "Re-run with --accept-animethemes-terms."
-        )
-        raise typer.Exit(code=3)
-
-    if not path.exists():
-        console.print(f"[red]MISSING[/] file: {path}")
-        raise typer.Exit(code=2)
-
-    if not path.is_file():
-        console.print(f"[red]INVALID[/] not a file: {path}")
-        raise typer.Exit(code=2)
-
+    """Find the openings and save the matches to a file you can edit."""
+    _require_terms(accept_animethemes_terms)
+    target = output or path.with_suffix(".lock.json")
     try:
-        ranking = _load_ranking(path)
-    except ValidationError as exc:
-        console.print("[red]INVALID[/] ranking schema")
-        for error in exc.errors():
-            loc = ".".join(str(part) for part in error["loc"])
-            console.print(f"  {loc}: {error['msg']}")
-        raise typer.Exit(code=2) from exc
-    except (ValueError, OSError, UnicodeDecodeError) as exc:
-        console.print(f"[red]ERROR[/] {exc}")
-        raise typer.Exit(code=2) from exc
-
-    lock_path = output.expanduser().resolve() if output is not None else default_lock_path(path)
-
-    cache_root = cache_dir.expanduser() / "api" / "animethemes" if cache_dir is not None else None
-    client = AnimeThemesClient(
-        rate_limiter=TokenBucketRateLimiter(),
-        cache=ApiCache(root=cache_root),
-    )
-
-    resolved_entries: list[ResolvedEntry] = []
-
-    try:
-        with console.status("Resolving entries via AnimeThemes..."):
-            for entry in ranking.entries:
-                try:
-                    resolved_entry = resolve_entry(
-                        entry,
-                        client,
-                        first=first,
-                        min_score=min_score,
-                        best_guess=best_guess,
-                    )
-                except AnimeThemesError as exc:
-                    resolved_entry = ResolvedEntry(
-                        rank=entry.rank,
-                        title=entry.title,
-                        anime=entry.anime,
-                        error=str(exc),
-                    )
-                resolved_entries.append(resolved_entry)
-    finally:
-        client.close()
-
-    lockfile = Lockfile(
-        generated_at=datetime.now(UTC),
-        ranking_file=str(path),
-        entries=resolved_entries,
-    )
-
-    write_lockfile(lockfile, lock_path)
-
-    resolved_count = sum(1 for item in resolved_entries if item.resolved is not None)
-    console.print(f"[green]OK[/] resolved {resolved_count}/{len(resolved_entries)} entries")
-    console.print(f"[green]LOCKFILE[/] {lock_path}")
-
-    for item in resolved_entries:
-        if item.error:
-            console.print(f"[red]#{item.rank}[/] {item.title}: {item.error}")
-            continue
-
-        if item.resolved is not None:
-            console.print(
-                f"[green]#{item.rank}[/] {item.title} -> "
-                f"{item.resolved.video_basename} ({item.resolved.score:.2f})"
-            )
-
-        for warning in item.warnings:
-            console.print(f"[yellow]#{item.rank} WARN[/] {warning}")
-
-    if resolved_count != len(resolved_entries) and (not allow_partial or resolved_count == 0):
-        raise typer.Exit(code=3)
-
-
-@app.command()
-def download(
-    path: Path,
-    accept_animethemes_terms: bool = typer.Option(
-        False,
-        "--accept-animethemes-terms",
-        help="Accept AnimeThemes provider terms for remote media download.",
-    ),
-    include_audio: bool = typer.Option(
-        False,
-        "--include-audio",
-        help="Also download separate audio files when available.",
-    ),
-    force: bool = typer.Option(
-        False,
-        "--force",
-        help="Ignore cache and re-download media.",
-    ),
-    cache_dir: Path | None = typer.Option(
-        None,
-        "--cache-dir",
-        help="Override cache directory root.",
-    ),
-    no_verify_media: bool = typer.Option(
-        False,
-        "--no-verify-media",
-        help="Skip ffprobe validation after download.",
-    ),
-) -> None:
-    """Download media referenced by a lockfile into local cache."""
-    if not accept_animethemes_terms:
-        console.print(
-            "[red]TERMS[/] AnimeThemes media download is opt-in. "
-            "Re-run with --accept-animethemes-terms."
-        )
-        raise typer.Exit(code=3)
-
-    _read_lockfile_or_exit(path)
-
-    try:
-        results = download_lockfile(
-            path,
-            cache_dir=cache_dir,
-            include_audio=include_audio,
-            force=force,
-            verify_media=not no_verify_media,
-        )
-    except (DownloadError, MediaValidationError, FFprobeError, OSError) as exc:
-        console.print(f"[red]DOWNLOAD[/] {exc}")
-        raise typer.Exit(code=4) from exc
-
-    console.print(f"[green]OK[/] prepared {len(results)} media files")
-
-    for result in results:
-        status = "CACHED" if result.from_cache else "DOWNLOADED"
-        color = "green" if result.from_cache else "cyan"
-        console.print(
-            f"[{color}]{status}[/] {result.target.kind} {result.target.media_id}: "
-            f"{result.path} ({_format_bytes(result.size)})"
-        )
-
-    console.print(f"[green]LOCKFILE[/] {path.resolve()}")
-
-
-@highlight_app.command("detect")
-def highlight_detect(
-    path: Path,
-    excerpt_seconds: float = typer.Option(
-        15.0,
-        "--excerpt-seconds",
-        min=1.0,
-        max=90.0,
-        help="Target excerpt duration in seconds.",
-    ),
-    force: bool = typer.Option(
-        False,
-        "--force",
-        help="Recompute highlights and overwrite existing manual highlights.",
-    ),
-    cache_dir: Path | None = typer.Option(
-        None,
-        "--cache-dir",
-        help="Override cache directory root.",
-    ),
-) -> None:
-    """Detect or refresh highlights for a downloaded lockfile."""
-    lockfile = _read_lockfile_or_exit(path)
-    cache_root = default_media_cache_root(cache_dir)
-    updated = False
-    errors = 0
-
-    for entry in lockfile.entries:
-        resolved = entry.resolved
-
-        if resolved is None:
-            console.print(f"[red]#{entry.rank}[/] {entry.title}: unresolved entry")
-            errors += 1
-            continue
-
-        if entry.highlight is not None and entry.highlight.method == "manual" and not force:
-            console.print(f"[yellow]#{entry.rank}[/] {entry.title}: skipping manual highlight")
-            continue
-
-        if resolved.local_video_path is None:
-            console.print(
-                f"[red]#{entry.rank}[/] {entry.title}: missing local_video_path; run tao download"
-            )
-            errors += 1
-            continue
-
-        source = Path(resolved.local_video_path).expanduser()
-        if not source.exists():
-            console.print(f"[red]#{entry.rank}[/] {entry.title}: local source not found: {source}")
-            errors += 1
-            continue
-
-        try:
-            info = probe_media(source)
-        except FFprobeError as exc:
-            console.print(f"[red]#{entry.rank}[/] {entry.title}: ffprobe failed: {exc}")
-            errors += 1
-            continue
-
-        if info.duration is None or info.duration <= 0:
-            console.print(f"[red]#{entry.rank}[/] {entry.title}: invalid duration")
-            errors += 1
-            continue
-
-        highlight = detect_highlight(
-            source,
-            info.duration,
-            excerpt_seconds,
-            cache_root=cache_root,
-            video_id=resolved.video_id,
-            provider=resolved.provider,
-            force=force,
-        )
-
-        entry.highlight = highlight
-        updated = True
-
-        console.print(
-            f"[green]#{entry.rank}[/] {entry.title}: "
-            f"{highlight.start:.2f}s +{highlight.duration:.2f}s "
-            f"({highlight.method}, confidence={highlight.confidence:.2f})"
-        )
-
-        for warning in highlight.warnings:
-            console.print(f"[yellow]#{entry.rank} WARN[/] {warning}")
-
-    if updated:
-        write_lockfile(lockfile, path)
-        console.print(f"[green]LOCKFILE[/] {path.resolve()}")
-
-    if errors:
-        console.print(f"[red]FAIL[/] highlight detect: {errors} entry errors")
-        raise typer.Exit(code=3)
-
-    console.print("[green]PASS[/] highlight detect")
-
-
-@highlight_app.command("set")
-def highlight_set(
-    path: Path,
-    rank: int = typer.Option(..., "--rank", "-r", min=1, help="Entry rank to update."),
-    start: float = typer.Option(..., "--start", "-s", min=0.0, help="Highlight start in seconds."),
-    duration: float = typer.Option(
-        15.0,
-        "--duration",
-        "-d",
-        min=0.1,
-        help="Highlight duration in seconds.",
-    ),
-) -> None:
-    """Set a manual highlight for one lockfile entry."""
-    lockfile = _read_lockfile_or_exit(path)
-
-    for entry in lockfile.entries:
-        if entry.rank != rank:
-            continue
-
-        entry.highlight = Highlight(
-            start=round(start, 3),
-            duration=round(duration, 3),
-            method="manual",
-            confidence=1.0,
-            warnings=[],
-        )
-
-        write_lockfile(lockfile, path)
-        console.print(
-            f"[green]OK[/] #{rank} {entry.title}: manual highlight {start:.2f}s +{duration:.2f}s"
-        )
-        console.print(f"[green]LOCKFILE[/] {path.resolve()}")
-        return
-
-    console.print(f"[red]MISSING[/] rank {rank} not found in lockfile")
-    raise typer.Exit(code=2)
-
-
-@highlight_app.command("show")
-def highlight_show(path: Path) -> None:
-    """Show highlights stored in a lockfile."""
-    lockfile = _read_lockfile_or_exit(path)
-
-    for entry in lockfile.entries:
-        highlight = entry.highlight
-
-        if highlight is None:
-            console.print(f"[yellow]#{entry.rank}[/] {entry.title}: no highlight")
-            continue
-
-        console.print(
-            f"[cyan]#{entry.rank}[/] {entry.title}: "
-            f"{highlight.start:.2f}s +{highlight.duration:.2f}s "
-            f"({highlight.method}, confidence={highlight.confidence:.2f})"
-        )
-
-        for warning in highlight.warnings:
-            console.print(f"[yellow]#{entry.rank} WARN[/] {warning}")
+        lockfile = _resolve(path, cache_root(cache_dir))
+    except TaoError as exc:
+        raise _fail(str(exc), EXIT_INPUT) from exc
+    write_lockfile(lockfile, target)
+    console.print(f"Saved to {escape(str(target))}")
+    if any(entry.status != "ok" for entry in lockfile.entries):
+        raise typer.Exit(EXIT_UNSURE)
 
 
 @app.command()
 def make(
-    path: Path,
-    accept_animethemes_terms: bool = typer.Option(
-        False,
-        "--accept-animethemes-terms",
-        help="Accept AnimeThemes provider terms for one-shot resolution and download.",
+    path: Annotated[Path, typer.Argument(help="List (.txt, .json) or edited .lock.json.")],
+    output: Annotated[Path, typer.Option("--output", "-o", help="The video to create.")] = Path(
+        "tao.mp4"
     ),
-    output: Path = typer.Option(
-        Path("output") / "tao.mp4",
-        "--output",
-        "-o",
-        help="Output video path.",
-    ),
-    lockfile: Path | None = typer.Option(
-        None,
-        "--lockfile",
-        "-l",
-        help="Lockfile path. Defaults to <output-stem>.lock.json beside the output.",
-    ),
-    first: int = typer.Option(
-        10,
-        "--first",
-        min=1,
-        max=100,
-        help="Number of candidates to request per search query.",
-    ),
-    best_guess: bool = typer.Option(
-        False,
-        "--best-guess",
-        help="Accept ambiguous or low-confidence matches with warnings instead of failing.",
-    ),
-    min_score: float = typer.Option(
-        0.65,
-        "--min-score",
-        min=0.0,
-        max=1.0,
-        help="Minimum automatic acceptance score.",
-    ),
-    include_audio: bool = typer.Option(
-        False,
-        "--include-audio",
-        help="Also download separate audio files when available.",
-    ),
-    force_download: bool = typer.Option(
-        False,
-        "--force-download",
-        help="Ignore media cache and re-download media.",
-    ),
-    force_highlight: bool = typer.Option(
-        False,
-        "--force-highlight",
-        help="Recompute highlights even if cached/manual highlights exist.",
-    ),
-    excerpt_seconds: float = typer.Option(
-        15.0,
-        "--excerpt-seconds",
-        min=1.0,
-        max=90.0,
-        help="Excerpt duration for highlight detection.",
-    ),
-    cache_dir: Path | None = typer.Option(
-        None,
-        "--cache-dir",
-        help="Override cache directory root.",
-    ),
-    no_verify_media: bool = typer.Option(
-        False,
-        "--no-verify-media",
-        help="Skip ffprobe validation after download.",
-    ),
+    accept_animethemes_terms: AcceptTerms = False,
+    best_guess: Annotated[
+        bool, typer.Option("--best-guess", help="Accept matches that are not certain.")
+    ] = False,
+    skip_missing: Annotated[
+        bool, typer.Option("--skip-missing", help="Leave out openings that were not found.")
+    ] = False,
+    seconds: Annotated[
+        float | None, typer.Option(min=1, max=600, help="Length of each excerpt.")
+    ] = None,
+    full: Annotated[bool, typer.Option("--full", help="Use complete openings.")] = False,
+    countdown: Annotated[
+        bool | None,
+        typer.Option("--countdown/--no-countdown", help="Leave number one for the end."),
+    ] = None,
+    height: Annotated[
+        int | None, typer.Option(min=144, max=2160, help="Picture height, e.g. 720.")
+    ] = None,
     transition: Annotated[
-        str | None,
-        typer.Option(
-            "--transition",
-            help="Transition mode: none, fade, crossfade. Default: fade.",
-        ),
+        TransitionMode | None, typer.Option(help="How openings follow each other.")
     ] = None,
-    transition_duration: Annotated[
-        float | None,
-        typer.Option(
-            "--transition-duration",
-            help="Transition duration in seconds. Default: 0.5.",
-        ),
+    style: Annotated[
+        Path | None, typer.Option("--style", help="A look exported from the app.")
     ] = None,
+    cache_dir: CacheDir = None,
 ) -> None:
-    """Resolve, download, highlight and render a ranking in one command."""
-    if not accept_animethemes_terms:
-        console.print(
-            "[red]TERMS[/] AnimeThemes one-shot make is opt-in. "
-            "Re-run with --accept-animethemes-terms."
-        )
-        raise typer.Exit(code=3)
-
-    if not path.exists():
-        console.print(f"[red]MISSING[/] file: {path}")
-        raise typer.Exit(code=2)
-
-    if not path.is_file():
-        console.print(f"[red]INVALID[/] not a file: {path}")
-        raise typer.Exit(code=2)
-
+    """Make the video in one go."""
+    cache = cache_root(cache_dir)
     try:
-        ranking = _load_ranking(path)
-    except ValidationError as exc:
-        console.print("[red]INVALID[/] ranking schema")
-        for error in exc.errors():
-            loc = ".".join(str(part) for part in error["loc"])
-            console.print(f"  {loc}: {error['msg']}")
-        raise typer.Exit(code=2) from exc
-    except (ValueError, OSError, UnicodeDecodeError) as exc:
-        console.print(f"[red]ERROR[/] {exc}")
-        raise typer.Exit(code=2) from exc
-
-    output_path = output.expanduser().resolve()
-
-    ranking = ranking.model_copy(
-        update={
-            "output": _apply_transition_override(
-                ranking.output,
-                transition,
-                transition_duration,
-            )
-        }
-    )
-
-    try:
-        report = make_ranking(
-            ranking,
-            output_path,
-            ranking_path=path,
-            lockfile_path=lockfile,
-            first=first,
-            best_guess=best_guess,
-            min_score=min_score,
-            include_audio=include_audio,
-            force_download=force_download,
-            force_highlight=force_highlight,
-            excerpt_seconds=excerpt_seconds,
-            cache_dir=cache_dir,
-            verify_media=not no_verify_media,
-        )
-    except AnimeThemesError as exc:
-        console.print(f"[red]PROVIDER[/] {exc}")
-        raise typer.Exit(code=3) from exc
-    except SourceNotFoundError as exc:
-        console.print(f"[red]SOURCE[/] {exc}")
-        raise typer.Exit(code=4) from exc
-    except HighlightError as exc:
-        console.print(f"[red]HIGHLIGHT[/] {exc}")
-        raise typer.Exit(code=5) from exc
-    except (DownloadError, MediaValidationError, FFprobeError, OSError) as exc:
-        console.print(f"[red]DOWNLOAD[/] {exc}")
-        raise typer.Exit(code=4) from exc
-    except RenderError as exc:
-        console.print(f"[red]RENDER[/] {exc}")
-        raise typer.Exit(code=5) from exc
-    except (ValueError, UnicodeDecodeError) as exc:
-        console.print(f"[red]ERROR[/] {exc}")
-        raise typer.Exit(code=2) from exc
-
-    report_path = output_path.parent / f"{output_path.stem}.make-report.json"
-    report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
-
-    for stage in report.stages:
-        colors = {
-            "ok": "green",
-            "failed": "red",
-            "skipped": "yellow",
-        }
-        detail = f" - {stage.detail}" if stage.detail else ""
-        duration = f" ({stage.duration_seconds:.2f}s)" if stage.duration_seconds is not None else ""
-        console.print(
-            f"[{colors[stage.status]}]{stage.status.upper()}[/] {stage.name}{detail}{duration}"
-        )
-
-    failed_resolve = next(
-        (stage for stage in report.stages if stage.name == "resolve" and stage.status == "failed"),
-        None,
-    )
-
-    if failed_resolve is not None:
-        console.print(f"[red]RESOLVE[/] {failed_resolve.detail}")
-        console.print(f"[red]REPORT[/] {report_path}")
-        raise typer.Exit(code=3)
-
-    console.print(f"[green]OK[/] made {report.entries_rendered}/{report.resolved_total} entries")
-    console.print(f"[green]OUTPUT[/] {report.output_path}")
-    console.print(f"[green]LOCKFILE[/] {report.lockfile_path}")
-    console.print(f"[green]REPORT[/] {report_path}")
-
-    if report.render_report is not None:
-        for warning in report.render_report.warnings:
-            console.print(f"[yellow]WARN[/] {warning}")
-
-    for warning in report.warnings:
-        if report.render_report is not None and warning in report.render_report.warnings:
-            continue
-        console.print(f"[yellow]WARN[/] {warning}")
-
-
-@app.command()
-def render(
-    path: Path,
-    output: Path = typer.Option(
-        Path("output") / "tao.mp4",
-        "--output",
-        "-o",
-        help="Output video path.",
-    ),
-    from_lockfile: bool = typer.Option(
-        False,
-        "--lockfile",
-        help="Treat input path as a lockfile even if the filename does not end in .lock.json.",
-    ),
-    excerpt_seconds: float = typer.Option(
-        15.0,
-        "--excerpt-seconds",
-        min=1.0,
-        max=90.0,
-        help="Excerpt duration when auto-detecting highlights from a lockfile.",
-    ),
-    force_highlight: bool = typer.Option(
-        False,
-        "--force-highlight",
-        help="Recompute highlights even if cached/manual highlights exist.",
-    ),
-    cache_dir: Path | None = typer.Option(
-        None,
-        "--cache-dir",
-        help="Override cache directory root.",
-    ),
-    transition: Annotated[
-        str | None,
-        typer.Option(
-            "--transition",
-            help="Transition mode: none, fade, crossfade. Default: fade.",
-        ),
-    ] = None,
-    transition_duration: Annotated[
-        float | None,
-        typer.Option(
-            "--transition-duration",
-            help="Transition duration in seconds. Default: 0.5.",
-        ),
-    ] = None,
-) -> None:
-    """Render the final compilation video from local sources or a lockfile."""
-    if not path.exists():
-        console.print(f"[red]MISSING[/] file: {path}")
-        raise typer.Exit(code=2)
-
-    if not path.is_file():
-        console.print(f"[red]INVALID[/] not a file: {path}")
-        raise typer.Exit(code=2)
-
-    output_path = output.expanduser().resolve()
-    use_lockfile = from_lockfile or path.name.endswith(".lock.json")
-
-    try:
-        if use_lockfile:
-            _read_lockfile_or_exit(path)
-            output_config = _apply_transition_override(
-                OutputConfig(),
-                transition,
-                transition_duration,
-            )
-            report = render_lockfile(
-                path,
-                output_path,
-                excerpt_seconds=excerpt_seconds,
-                cache_dir=cache_dir,
-                force_highlight=force_highlight,
-                output_config=output_config,
-            )
+        # Read first, so that a mistake in it shows before anything is downloaded.
+        look = _read_style(style) if style else None
+        if is_lockfile(path):
+            lockfile = read_lockfile(path)
+            if any(entry.source is None for entry in lockfile.entries):
+                _require_terms(accept_animethemes_terms)
         else:
-            ranking = _load_ranking(path)
-            ranking = ranking.model_copy(
-                update={
-                    "output": _apply_transition_override(
-                        ranking.output,
-                        transition,
-                        transition_duration,
-                    )
-                }
-            )
-            report = render_ranking(ranking, output_path, ranking_path=path)
-    except ValidationError as exc:
-        console.print("[red]INVALID[/] input schema")
-        for error in exc.errors():
-            loc = ".".join(str(part) for part in error["loc"])
-            console.print(f"  {loc}: {error['msg']}")
-        raise typer.Exit(code=2) from exc
-    except SourceNotFoundError as exc:
-        console.print(f"[red]SOURCE[/] {exc}")
-        raise typer.Exit(code=4) from exc
-    except (RenderError, FFprobeError, OSError) as exc:
-        console.print(f"[red]RENDER[/] {exc}")
-        raise typer.Exit(code=5) from exc
-    except (ValueError, UnicodeDecodeError) as exc:
-        console.print(f"[red]ERROR[/] {exc}")
-        raise typer.Exit(code=2) from exc
+            _require_terms(accept_animethemes_terms)
+            lockfile = _resolve(path, cache)
+            unsure = [entry for entry in lockfile.entries if entry.status == "check"]
+            if unsure and not best_guess:
+                raise _fail(
+                    "Some matches are not certain. Use --best-guess to accept them, or "
+                    "'tao resolve' to choose by hand.",
+                    EXIT_UNSURE,
+                )
+        if skip_missing:
+            lockfile.entries = [entry for entry in lockfile.entries if entry.usable]
+            if not lockfile.entries:
+                raise _fail("None of the openings was found.", EXIT_UNSURE)
+        if look:
+            lockfile.output = look.apply(lockfile.output)
+        lockfile.output = _override(lockfile.output, seconds, full, countdown, height, transition)
 
-    report_path = output_path.parent / f"{output_path.stem}.report.json"
-    report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        columns = (
+            TextColumn("{task.description}"),
+            BarColumn(),
+            TaskProgressColumn(),
+            TimeElapsedColumn(),
+        )
+        with ProgressBar(*columns, console=console) as bar:
+            task = bar.add_task("Starting", total=1.0)
 
-    console.print(f"[green]OK[/] rendered {report.entries_rendered}/{report.entries_total} entries")
-    console.print(f"[green]OUTPUT[/] {output_path}")
-    console.print(f"[green]REPORT[/] {report_path}")
+            def on_progress(progress: Progress) -> None:
+                stage = {"download": "Downloading", "render": "Rendering", "join": "Joining"}
+                bar.update(
+                    task,
+                    completed=progress.fraction,
+                    description=f"{stage[progress.stage]} {progress.current}/{progress.total}",
+                )
 
-    for warning in report.warnings:
-        console.print(f"[yellow]WARN[/] {warning}")
+            result = make_video(lockfile, output, cache_dir=cache, on_progress=on_progress)
+    except TaoError as exc:
+        raise _fail(str(exc), EXIT_INPUT if exc.code == "input" else 1) from exc
+    for rank, reason in result.skipped.items():
+        console.print(f"[yellow]Left out:[/] #{rank} ({SKIPPED[reason]})")
+    minutes, rest = divmod(round(result.duration), 60)
+    console.print(f"[green]Done:[/] {escape(str(result.output))} ({minutes}:{rest:02d})")
+
+
+def _read_style(path: Path) -> StyleFile:
+    try:
+        look = StyleFile.model_validate_json(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise InputError(f"Cannot read {path}: {exc.strerror or exc}") from exc
+    except (ValidationError, UnicodeDecodeError) as exc:
+        detail = format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
+        raise InputError(f"{path.name}: {detail}") from exc
+    font_files(look.style)
+    return look
+
+
+def _override(
+    output: OutputConfig,
+    seconds: float | None,
+    full: bool,
+    countdown: bool | None,
+    height: int | None,
+    transition: TransitionMode | None,
+) -> OutputConfig:
+    changes: dict[str, object] = {}
+    if full:
+        changes["excerpt_seconds"] = None
+    elif seconds is not None:
+        changes["excerpt_seconds"] = seconds
+    if countdown is not None:
+        changes["countdown"] = countdown
+    if height is not None:
+        changes["height"] = height - height % 2
+        changes["width"] = round(height * output.width / output.height / 2) * 2
+    if transition is not None:
+        changes["transition_mode"] = transition
+    return output.model_copy(update=changes)
 
 
 @app.command()
-def summary(
-    path: Path,
-    fail_on_error: bool = typer.Option(
-        False,
-        "--fail-on-error",
-        help="Exit with code 1 if any lockfile entry is unresolved or failed.",
-    ),
-) -> None:
-    """Summarize resolution results from a lockfile."""
-    lockfile = _read_lockfile_or_exit(path)
-    rows, resolved_count, total = summarize_lockfile(lockfile)
-
-    for row in rows:
-        color = "green" if row.status == "OK" else "red"
-        anime = f" | input_anime={row.anime}" if row.anime else ""
-        console.print(f"[{color}]{row.status}[/] #{row.rank} {row.title}{anime} -> {row.detail}")
-
-    console.print(f"[bold]resolved[/bold] {resolved_count}/{total}")
-
-    if fail_on_error and resolved_count != total:
-        raise typer.Exit(code=1)
+def doctor(cache_dir: CacheDir = None) -> None:
+    """Check that this computer can make videos."""
+    cache = cache_root(cache_dir)
+    try:
+        run_ffmpeg(
+            ["-f", "lavfi", "-i", "color=s=64x64:d=0.1", "-c:v", "libx264", "-f", "null", "-"]
+        )
+        cache.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(cache).free
+    except (TaoError, OSError) as exc:
+        raise _fail(str(exc)) from exc
+    console.print(f"[green]OK[/] ffmpeg: {escape(ffmpeg_exe())}")
+    console.print(f"[green]OK[/] cache: {escape(str(cache))} ({free / 1e9:.0f} GB free)")

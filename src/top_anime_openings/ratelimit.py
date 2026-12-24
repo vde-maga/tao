@@ -6,17 +6,13 @@ from collections.abc import Callable
 
 
 class TokenBucketRateLimiter:
-    """Simple synchronous token bucket rate limiter.
-
-    Default values match the AnimeThemes API guidance:
-    90 requests per minute == 1.5 tokens per second.
-    """
+    """Thread-safe token bucket: bursts of ``capacity``, then ``refill_rate`` per second."""
 
     def __init__(
         self,
         *,
-        capacity: float = 90.0,
-        refill_rate: float = 1.5,
+        capacity: float,
+        refill_rate: float,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -39,17 +35,6 @@ class TokenBucketRateLimiter:
         if elapsed:
             self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_rate)
             self._last = now
-
-    def try_acquire(self, tokens: float = 1.0) -> bool:
-        if tokens <= 0:
-            return True
-
-        with self._lock:
-            self._refill()
-            if self.tokens >= tokens:
-                self.tokens -= tokens
-                return True
-            return False
 
     def acquire(self, tokens: float = 1.0) -> None:
         if tokens <= 0:

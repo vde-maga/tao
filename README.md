@@ -1,142 +1,118 @@
-# tao — Top Anime Openings
+# tao
 
-`tao` is a CLI tool to generate anime opening compilation videos from a simple user-provided ranking.
+Escreva uma lista das suas openings de anime favoritas e receba um vídeo com todas, já com a posição, o nome da música, o anime e quem canta.
 
-The goal is:
+*[English below](#english)*
 
-> input: a list of anime openings
-> output: a single MP4 video with ranked excerpts, minimal overlay, intro, normalized audio, and reproducible cache
+## Abrir o programa
 
-## Status
+1. Nesta página, clique em **Code** e depois em **Download ZIP**.
+2. Extraia o ficheiro: clique nele com o botão direito e escolha **Extrair tudo**.
+3. Na pasta nova, abra o ficheiro do seu computador:
+   - Windows: **Iniciar no Windows**
+   - Mac: **Iniciar no Mac** (na primeira vez, clique com o botão direito e escolha **Abrir**)
+   - Linux: **Iniciar no Linux**
 
-This repository is currently in **M8: one-shot make pipeline**.
+A primeira vez demora uns minutos, porque o programa vai buscar o que precisa. Depois abre-se uma página no navegador. Deixe a janela preta aberta enquanto usa o programa; para sair, feche-a.
 
-Implemented:
+Se o Windows mostrar um aviso azul, clique em **Mais informações** e em **Executar mesmo assim**.
 
-- Nix development shell;
-- `tao` CLI;
-- `doctor` checks for ffmpeg/ffprobe, codecs, filters, fonts, cache and disk;
-- TXT and JSON ranking validation;
-- local source rendering from JSON with `source` paths;
-- intro generation;
-- segment normalization;
-- audio loudness normalization;
-- global ASS overlay with rank, anime title, OP number and song title;
-- final MP4 composition;
-- JSON render report;
-- AnimeThemes GraphQL resolver;
-- rate-limited API client;
-- API response cache;
-- candidate scoring;
-- lockfile generation via `tao resolve`;
-- robust media downloader via `tao download`;
-- local media cache with atomic writes, file locks, resume support and metadata sidecars;
-- optional ffprobe validation for downloaded media;
-- optional separate audio download via `--include-audio`;
-- pure-Python audio heuristic highlight detection;
-- highlight cache per video;
-- manual highlight override via `tao highlight set`;
-- rendering directly from AnimeThemes lockfiles with per-segment highlights;
-- render transitions: `none`, `fade`, `crossfade`;
-- default transition mode `fade` with 0.5 second duration;
-- CFR output enforcement to reduce concat FPS drift;
-- one-shot `tao make` command orchestrating resolve, download, highlight and render;
-- aggregate make report JSON;
-- opt-in AnimeThemes terms acceptance;
-- tests with synthetic media, mocked provider/download responses, highlight rendering, transitions and one-shot CLI guards.
+## Fazer um vídeo
 
-Known limitations:
+1. **Escreva a lista**, uma opening por linha. Pode ser a música, o anime, ou os dois:
 
-- intro title card is intentionally minimal;
-- automatic highlight detection is heuristic-based and may need manual correction;
-- crossfade changes total output duration by overlapping clips;
-- `tao make` is sequential; render dominates runtime and is not yet parallelized or segment-cached.
+   ```text
+   Gurenge - Demon Slayer
+   Blue Bird
+   Naruto Shippuden opening 16
+   ```
 
-Not implemented yet:
+2. **Veja se são estas.** As linhas a amarelo precisam da sua ajuda: confirme, troque por outra ou tire. Pode ver cada opening e escolher o momento em que começa.
+3. **Faça o vídeo.** Quando estiver pronto, pode vê-lo ali mesmo. Fica guardado na pasta `tao`, dentro dos seus Vídeos.
 
-- batch hardening for 50-100 openings;
-- richer intro motion graphics;
-- TUI/wizard;
-- community highlight registry;
-- local library scanner.
+Falta uma opening? Em **Trocar**, escolha **Usar um vídeo do meu computador**.
 
-## Requirements
+### Mudar o aspeto
 
-For development:
+Não precisa de mexer em nada: o aspeto normal já vem pronto. Se quiser mudar, antes de fazer o vídeo carregue em **Personalizar o aspeto**.
 
-- Nix with flakes enabled, optional but recommended;
-- `uv`;
-- Python 3.12+;
-- `ffmpeg` and `ffprobe` for future media processing.
+- Escolha um dos aspetos prontos, ou mude cada parte no seu separador: **Início**, **Cartão**, **Legenda**, **Saída** e **1.º lugar**.
+- A imagem grande mostra como vai ficar. Pode arrastar a legenda para outro sítio e carregar em **Ver em movimento**.
+- Na linha do tempo, por baixo da imagem, dois cliques juntam um ponto a um movimento. Em cada ponto escolhe o sítio, o tamanho, a rotação e a visibilidade.
+- **Anular** desfaz a última mudança e **Voltar ao aspeto normal** desfaz todas. Pode guardar os seus aspetos com um nome ou num ficheiro.
 
-## Development
+O vídeo é para uso pessoal. As músicas e as imagens têm dono, e as [regras do AnimeThemes](https://animethemes.moe/about/terms-of-service) proíbem ganhar dinheiro com elas. Leia também o [aviso legal](DISCLAIMER.md).
 
-Enter the Nix development shell:
+---
+
+## English
+
+tao turns a list of anime openings into one video, with the position, song, anime and artist on screen. Download the ZIP, extract it and open the **Iniciar** file for your system. The page has an English button.
+
+**Customise the look**, before making the video, changes what is written, its lettering, colours and place, the card between openings, the title at the start and every movement, with keyframes on a timeline. The preview is rendered exactly like the video. Nothing has to be changed to make a video.
+
+### Command line
+
+With [uv](https://docs.astral.sh/uv/) installed:
 
 ```bash
-nix develop
+uv run tao                                  # open the app
+uv run tao make list.txt -o top.mp4 --accept-animethemes-terms
+uv run tao make list.txt --full --countdown --height 720
 ```
 
-Install dependencies:
+The terms only have to be accepted once. ffmpeg is included; set `IMAGEIO_FFMPEG_EXE` to use another one.
+
+`make` stops when a match is uncertain. Either accept the best guesses with `--best-guess`, or choose by hand:
 
 ```bash
-uv sync --all-groups
+uv run tao resolve list.txt                 # writes list.lock.json
+uv run tao make list.lock.json -o top.mp4
 ```
 
-Run the CLI:
+In that file, copy one of the `alternatives` over `opening`, or set `start` to the second at which the excerpt begins.
+
+To use a look saved to a file from the app:
 
 ```bash
-uv run tao --help
-uv run tao doctor
-uv run tao validate examples/top3.txt
+uv run tao make list.txt -o top.mp4 --style tao-look.json
 ```
 
-Run tests:
+`--transition` is `number` (default), `fade`, `crossfade` or `none`. `--skip-missing` leaves out openings that were not found.
+
+### List format
+
+- `Song - Anime` or `Anime - Song`, or just one of them
+- `Anime OP3` picks an opening by its number
+- `# Title` on its own line names the video
+- Numbering is optional
+
+A `.json` list can also use local videos and set the output:
+
+```json
+{
+  "title": "My top 2",
+  "output": { "width": 1280, "height": 720, "excerpt_seconds": 30 },
+  "entries": [
+    { "rank": 1, "title": "Gurenge", "anime": "Demon Slayer" },
+    { "rank": 2, "title": "My own edit", "source": "videos/edit.mp4" }
+  ]
+}
+```
+
+### Where the data comes from
+
+- [AnimeThemes](https://animethemes.moe) provides the videos and their details.
+- [MusicBrainz](https://musicbrainz.org) provides other titles of a song, such as its English or Japanese name, when AnimeThemes does not recognise it.
+
+### Development
 
 ```bash
+uv sync
 uv run pytest
+uv run ruff check . && uv run ruff format . && uv run mypy
 ```
 
-Lint/type checks:
+`nix develop` opens a shell with everything needed. Pushing a tag such as `v1.0.0` publishes a standalone program for Windows, Mac and Linux.
 
-Inside the Nix dev shell, `ruff` is provided natively:
-
-```bash
-ruff format .
-ruff check .
-uv run mypy src
-```
-
-On non-Nix systems, you can usually use:
-
-```bash
-uv run ruff format .
-uv run ruff check .
-uv run mypy src
-```
-
-## Planned user workflow
-
-Eventually, the intended workflow will be:
-
-```bash
-tao render minha-lista.txt \
-  --accept-animethemes-terms \
-  --output top10.mp4
-```
-
-Where `minha-lista.txt` can be as simple as:
-
-```text
-1. Gurenge - Demon Slayer: Kimetsu no Yaiba
-2. unravel - Tokyo Ghoul
-3. DREAM SOLISTER - Hibike! Euphonium
-```
-
-## Legal notice
-
-This project does **not** host, bundle, or redistribute copyrighted anime audio/video content.
-
-Remote providers are intended to be opt-in and must be used according to their terms. The user is responsible for ensuring they have the right to access, download, process, and use any media obtained through the tool.
-
-See [`DISCLAIMER.md`](DISCLAIMER.md).
+The code is under the [MIT license](LICENSE). The fonts Dela Gothic One and M PLUS 1p are under the SIL Open Font License.

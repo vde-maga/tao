@@ -58,3 +58,6 @@ Thumbs.db
 
 # Generated tao make reports
 *.make-report.json
+
+# PyInstaller
+*.spec
